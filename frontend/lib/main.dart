@@ -103,7 +103,10 @@ class _MyHomePageState extends State<MyHomePage> {
                   ),
                   subtitle: Text(
                     '${course['semester']} ${course['year']} · '
-                    '${course['github'] == true ? 'GitHub' : 'GitLab'}',
+                    '${[
+                      if (course['github'] == true) 'GitHub',
+                      if (course['gitlab'] == true) 'GitLab',
+                    ].join(' + ')}',
                     style: const TextStyle(fontSize: 16),
                   ),
                   trailing: const Icon(Icons.chevron_right),

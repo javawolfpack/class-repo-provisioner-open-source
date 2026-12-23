@@ -24,22 +24,37 @@ browser ──▶ │  /            Flutter web app (static files)   │
 
 ## What it does for each student
 
-**GitHub course**
+A course can create **GitHub repos, GitLab repos, or both**.
+
+**GitHub**
 1. Creates a team named "First Last" in the course org and invites the student.
-2. Creates a private repo, e.g. `CSCI440-F26-Ada-Lovelace`: empty, or generated
-   from a template repo.
+2. Creates a private repo, e.g. `CSCI440-F26-Ada-Lovelace`, with optional starter code.
 3. Gives the student's team the course's permission (default *Maintain*) and,
    if the org has a `TA` team, gives it *Write*.
 
-**GitLab course**
+**GitLab**
 1. Creates (or reuses) a private subgroup `CSCI644-Ada-Lovelace` under the course's
    parent group.
-2. Creates the semester's project in it, optionally importing a starter repo.
+2. Creates the semester's project in it, with optional starter code.
 3. Adds the student as Maintainer, with an optional expiry date.
 
+**GitHub + GitLab**: the student works in GitHub, and their GitLab project (same
+name) is filled from their GitHub repo. The course's *GitLab sync* setting picks
+how:
+- **Mirror** (default): a GitLab pull mirror of the GitHub repo that stays in
+  sync and runs GitLab CI on each update. Needs GitLab Premium/Ultimate (GitLab
+  for Education qualifies).
+- **Copy once**: a one-time copy, for any GitLab tier.
+
+**Starter code** can be the name of a GitHub template repo (GitHub courses) or any
+git URL. With a URL, the worker clones it and pushes it into each new repo (GitHub's
+old source-import API no longer exists). Private starters on your GitHub or GitLab
+host are read with the configured tokens.
+
 Requests are queued and handled by the worker. The web app shows progress and
-links to the new repo when it's done. Each student can have one live request per
-course; failed requests can be retried by the student or from the admin.
+links to the new repo(s) when they're done. Each GitHub/GitLab account can have
+one live request per course. If a request fails partway (say, GitHub worked and
+GitLab didn't), **Retry** in the admin only redoes the missing part.
 
 ## Quick start
 
@@ -69,6 +84,7 @@ Everything is set in `.env`. See [`.env.example`](.env.example) for every option
 | `DJANGO_SECRET_KEY` | Required. Long random string. |
 | `DJANGO_ALLOWED_HOSTS`, `DJANGO_CSRF_TRUSTED_ORIGINS` | Your hostname(s), e.g. `repos.example.edu` / `https://repos.example.edu`. |
 | `GITHUB_TOKEN` | Token from an owner of each course org. Fine-grained: org *Administration* + *Members* read/write and repo *Administration* read/write; or classic `repo` + `admin:org`. |
+| `GITHUB_MIRROR_TOKEN` | Optional read-only token (repo *Contents: read*) used to read student GitHub repos for GitLab mirrors/copies. It gets stored in each GitLab mirror, so prefer this over the admin token. Defaults to `GITHUB_TOKEN`. |
 | `GITHUB_API_URL`, `GITHUB_WEB_URL` | Change for GitHub Enterprise Server. |
 | `GITLAB_TOKEN`, `GITLAB_URL` | `api`-scoped token with Owner on each parent group; self-hosted GitLab works. |
 | `REPO_NAME_PATTERN` | Default `{program}{number}-{semester_code}{yy}-{first}-{last}`. Each course can override it. |
@@ -101,12 +117,12 @@ checks have a stricter limit.
 
 | Method | Path | Body | Result |
 | --- | --- | --- | --- |
-| GET | `/api/courses` |  | Active courses |
+| GET | `/api/courses` |  | Active courses (`github`, `gitlab`, `githuburl`, `gitlaburl`, `gitlabsync`) |
 | POST | `/api/test/token` | `id`, `coursetoken` | 200 / 403 |
 | POST | `/api/test/github/username` | `githubusername` | 200 / 404 |
 | POST | `/api/test/gitlab/username` | `gitlabusername` | 200 / 404 |
-| POST | `/api/submissions` | `id`, `firstname`, `lastname`, `githubusername` or `gitlabusername`, `coursetoken` | 202 queued (409 if it already exists) |
-| GET | `/api/submissions/<id>` |  | `status`: `queued` / `running` / `succeeded` / `failed`, plus `message`, `repo_url` |
+| POST | `/api/submissions` | `id`, `firstname`, `lastname`, `githubusername` and/or `gitlabusername` (per course), `coursetoken` | 202 queued (409 if it already exists) |
+| GET | `/api/submissions/<id>` |  | `status`: `queued` / `running` / `succeeded` / `failed`, plus `message`, `github_repo_url`, `gitlab_repo_url` |
 | GET | `/api/health` |  | `{"status": "ok"}` |
 
 ## Development
@@ -144,6 +160,7 @@ backend/            Django project (config/) and app (provisioner/)
     admin.py        Admin screens and actions
     api.py          JSON API for the Flutter app
     providers.py    GitHub and GitLab logic
+    gitops.py       git clone/push for starter code and GitHub -> GitLab copies
     tasks.py        Background task run by the worker
 frontend/           Flutter web app + NGINX config
 docker-compose.yml  db, web, worker, nginx

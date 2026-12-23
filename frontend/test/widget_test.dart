@@ -44,6 +44,36 @@ void main() {
     expect(find.textContaining('No courses'), findsOneWidget);
   });
 
+  testWidgets('shows both hosts for a GitHub + GitLab course', (tester) async {
+    final client = MockClient((_) async => http.Response(
+          jsonEncode([
+            {
+              'id': 2,
+              'coursename': 'Mobile Apps',
+              'program': 'CSCI',
+              'number': 467,
+              'semester': 'Spring',
+              'year': 2027,
+              'github': true,
+              'gitlab': true,
+              'orgurl': 'https://github.com/Example-CSCI467',
+              'githuburl': 'https://github.com/Example-CSCI467',
+              'gitlaburl': 'https://gitlab.com/Example/CSCI467',
+              'gitlabsync': 'mirror',
+            }
+          ]),
+          200,
+        ));
+    await tester.pumpWidget(MyApp(api: ApiClient(client: client)));
+    await tester.pumpAndSettle();
+    expect(find.text('Spring 2027 · GitHub + GitLab'), findsOneWidget);
+
+    await tester.tap(find.text('CSCI 467 Mobile Apps'));
+    await tester.pumpAndSettle();
+    expect(find.text('GitHub Username *'), findsOneWidget);
+    expect(find.text('GitLab Username *'), findsOneWidget);
+  });
+
   test('API errors surface the server detail message', () async {
     final client = MockClient((_) async =>
         http.Response(jsonEncode({'detail': 'Invalid course token.'}), 403));

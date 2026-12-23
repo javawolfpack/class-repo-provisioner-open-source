@@ -14,6 +14,9 @@ class SuccessPage extends StatelessWidget {
     }
   }
 
+  String _str(Map<String, dynamic>? map, String key) =>
+      (map?[key] as String?) ?? '';
+
   Widget _button(String label, VoidCallback onPressed) {
     return Padding(
       padding: const EdgeInsets.all(8.0),
@@ -27,53 +30,75 @@ class SuccessPage extends StatelessWidget {
     );
   }
 
+  Widget _note(String text) {
+    return Padding(
+      padding: const EdgeInsets.all(8.0),
+      child: Text(text,
+          textAlign: TextAlign.center, style: const TextStyle(fontSize: 18.0)),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final isGitHub = course['github'] == true;
-    final host = isGitHub ? 'GitHub' : 'GitLab';
-    final orgUrl = (course['orgurl'] as String?) ?? '';
-    final repoUrl = (submission?['repo_url'] as String?) ?? '';
+    final useGitHub = course['github'] == true;
+    final useGitLab = course['gitlab'] == true;
     final label = '${course['program']} ${course['number']}';
+    final githubOrg = _str(course, 'githuburl').isNotEmpty
+        ? _str(course, 'githuburl')
+        : (useGitHub ? _str(course, 'orgurl') : '');
+    final gitlabGroup = _str(course, 'gitlaburl').isNotEmpty
+        ? _str(course, 'gitlaburl')
+        : (!useGitHub ? _str(course, 'orgurl') : '');
+    final githubRepo = _str(submission, 'github_repo_url');
+    final gitlabRepo = _str(submission, 'gitlab_repo_url');
+    final sync = course['gitlabsync'];
 
     return Scaffold(
       appBar: AppBar(
         backgroundColor: Theme.of(context).colorScheme.inversePrimary,
         title: const Text('Success!'),
       ),
-      body: Padding(
+      body: SingleChildScrollView(
         padding: const EdgeInsets.all(32.0),
         child: Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              const Text('You have successfully generated a repo for',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 20.0)),
-              Text('${course['coursename']}',
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 24.0)),
-              if (isGitHub)
-                Padding(
-                  padding: const EdgeInsets.all(8.0),
-                  child: Text(
-                    'Make sure to visit the $label organization on GitHub within a '
-                    'week (7 days) to accept your invitation.',
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 640),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Text(
+                    'You have successfully generated '
+                    '${useGitHub && useGitLab ? 'repos' : 'a repo'} for',
                     textAlign: TextAlign.center,
-                    style: const TextStyle(fontSize: 18.0),
-                  ),
-                ),
-              if (repoUrl.isNotEmpty)
-                _button('Open your repo on $host', () => _open(repoUrl)),
-              if (orgUrl.isNotEmpty)
-                _button(
-                  'Go to the $label ${isGitHub ? 'organization' : 'group'} on $host',
-                  () => _open(orgUrl),
-                ),
-              _button('Return to Courses Page', () {
-                Navigator.of(context).popUntil((route) => route.isFirst);
-              }),
-            ],
+                    style: const TextStyle(fontSize: 20.0)),
+                Text('${course['coursename']}',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 24.0)),
+                if (useGitHub)
+                  _note('Make sure to visit the $label organization on GitHub '
+                      'within a week (7 days) to accept your invitation.'),
+                if (useGitHub && useGitLab && sync == 'mirror')
+                  _note('Your GitLab project mirrors your GitHub repo. Push your '
+                      'work to GitHub; GitLab picks it up automatically and runs CI.'),
+                if (useGitHub && useGitLab && sync == 'copy')
+                  _note('Your GitLab project started as a copy of your GitHub repo. '
+                      'The two are not kept in sync.'),
+                if (githubRepo.isNotEmpty)
+                  _button('Open your repo on GitHub', () => _open(githubRepo)),
+                if (gitlabRepo.isNotEmpty)
+                  _button('Open your project on GitLab', () => _open(gitlabRepo)),
+                if (githubOrg.isNotEmpty)
+                  _button('Go to the $label organization on GitHub',
+                      () => _open(githubOrg)),
+                if (gitlabGroup.isNotEmpty)
+                  _button('Go to the $label group on GitLab',
+                      () => _open(gitlabGroup)),
+                _button('Return to Courses Page', () {
+                  Navigator.of(context).popUntil((route) => route.isFirst);
+                }),
+              ],
+            ),
           ),
         ),
       ),
