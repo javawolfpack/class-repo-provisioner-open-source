@@ -151,6 +151,9 @@ SITE_NAME = env("SITE_NAME", default="Class Repo Provisioner")
 GITHUB_TOKEN = env("GITHUB_TOKEN", default="")
 GITHUB_API_URL = env("GITHUB_API_URL", default="https://api.github.com")
 GITHUB_WEB_URL = env("GITHUB_WEB_URL", default="https://github.com")
+# Optional read-only token used to read student GitHub repos: stored in GitLab
+# pull mirrors and used for one-time copies. Falls back to GITHUB_TOKEN.
+GITHUB_MIRROR_TOKEN = env("GITHUB_MIRROR_TOKEN", default="")
 
 GITLAB_TOKEN = env("GITLAB_TOKEN", default="")
 GITLAB_URL = env("GITLAB_URL", default="https://gitlab.com")

@@ -3,7 +3,7 @@ import secrets
 from django.conf import settings
 from django.contrib import admin, messages
 from django.db import IntegrityError, transaction
-from django.utils.html import format_html
+from django.utils.html import format_html, format_html_join
 
 from . import tasks
 from .models import Course, Semester, Submission
@@ -18,13 +18,13 @@ class CourseAdmin(admin.ModelAdmin):
     list_display = (
         "__str__",
         "name",
-        "provider",
+        "hosts",
         "target",
         "active",
         "token",
         "submission_count",
     )
-    list_filter = ("active", "provider", "semester", "year", "program")
+    list_filter = ("active", "use_github", "use_gitlab", "semester", "year", "program")
     list_editable = ("active",)
     search_fields = ("program", "number", "name", "github_org", "gitlab_parent_group")
     actions = ["activate", "deactivate", "copy_to_next_term", "regenerate_tokens"]
@@ -32,13 +32,17 @@ class CourseAdmin(admin.ModelAdmin):
         (None, {"fields": ("program", "number", "name", "semester", "year", "active")}),
         ("Access", {"fields": ("token",)}),
         (
-            "Where repos are created",
+            "GitHub",
+            {"fields": ("use_github", "github_org", "org_url")},
+        ),
+        (
+            "GitLab",
             {
                 "fields": (
-                    "provider",
-                    "github_org",
+                    "use_gitlab",
                     "gitlab_parent_group",
-                    "org_url",
+                    "gitlab_group_url",
+                    "gitlab_sync",
                 )
             },
         ),
@@ -61,11 +65,25 @@ class CourseAdmin(admin.ModelAdmin):
         initial.setdefault("token", secrets.token_urlsafe(9))
         return initial
 
+    @admin.display(description="Hosts")
+    def hosts(self, obj):
+        label = obj.hosts_label
+        if obj.use_github and obj.use_gitlab:
+            label += f" ({obj.gitlab_sync})"
+        return label
+
     @admin.display(description="Org / group")
     def target(self, obj):
-        label = obj.github_org or obj.gitlab_parent_group
-        url = obj.resolved_org_url
-        return format_html('<a href="{}" target="_blank">{}</a>', url, label) if url else label
+        links = []
+        for label, url in ((obj.github_org, obj.github_url), (obj.gitlab_parent_group, obj.gitlab_url)):
+            if not label or (label == obj.github_org and not obj.use_github) or (
+                label == obj.gitlab_parent_group and not obj.use_gitlab
+            ):
+                continue
+            links.append(
+                format_html('<a href="{}" target="_blank">{}</a>', url, label) if url else label
+            )
+        return format_html_join(" · ", "{}", ((link,) for link in links))
 
     @admin.display(description="Submissions")
     def submission_count(self, obj):
@@ -121,23 +139,26 @@ class SubmissionAdmin(admin.ModelAdmin):
         "course",
         "first_name",
         "last_name",
-        "username",
+        "github_username",
+        "gitlab_username",
         "status",
-        "repo_link",
+        "repo_links",
     )
     list_filter = ("status", "course")
-    search_fields = ("first_name", "last_name", "username", "repo_name")
+    search_fields = ("first_name", "last_name", "github_username", "gitlab_username", "repo_name")
     date_hierarchy = "created"
     readonly_fields = (
         "id",
         "course",
         "first_name",
         "last_name",
-        "username",
+        "github_username",
+        "gitlab_username",
         "status",
         "message",
         "repo_name",
-        "repo_url",
+        "github_repo_url",
+        "gitlab_repo_url",
         "task_id",
         "created",
         "updated",
@@ -147,11 +168,16 @@ class SubmissionAdmin(admin.ModelAdmin):
     def has_add_permission(self, request):
         return False
 
-    @admin.display(description="Repo")
-    def repo_link(self, obj):
-        if obj.repo_url:
-            return format_html('<a href="{}" target="_blank">{}</a>', obj.repo_url, obj.repo_name)
-        return "—"
+    @admin.display(description="Repos")
+    def repo_links(self, obj):
+        links = [
+            (url, label)
+            for label, url in (("GitHub", obj.github_repo_url), ("GitLab", obj.gitlab_repo_url))
+            if url
+        ]
+        if not links:
+            return "—"
+        return format_html_join(" · ", '<a href="{}" target="_blank">{}</a>', links)
 
     @admin.action(description="Retry selected failed submissions")
     def retry(self, request, queryset):
@@ -167,7 +193,7 @@ class SubmissionAdmin(admin.ModelAdmin):
             except IntegrityError:
                 self.message_user(
                     request,
-                    f"{sub.username} already has another active submission; skipped.",
+                    f"{sub.display_username} already has another active submission; skipped.",
                     messages.WARNING,
                 )
         self.message_user(request, f"Re-queued {retried} submission(s).")

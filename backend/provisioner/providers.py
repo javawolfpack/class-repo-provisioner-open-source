@@ -1,24 +1,30 @@
 """Git hosting providers: the code that talks to GitHub and GitLab.
 
 Each provider exposes the same small interface so the API views and the
-background task don't care which host a course uses:
+background task don't care which host(s) a course uses:
 
 * ``user_exists(username)``: quick check for the signup form.
 * ``check_available(course, submission)``: raises ``ProvisionError`` if this
   student's repo already exists (run before queueing, for fast feedback).
-* ``provision(course, submission)``: does the work and returns a
+* ``provision(course, submission, ...)``: does the work and returns a
   ``ProvisionResult``. It runs in the background worker.
+
+For courses that use both hosts, GitHub is provisioned first and the GitLab
+project is then filled from the student's GitHub repo, as a pull mirror or a
+one-time copy (``Course.gitlab_sync``).
 """
 
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from datetime import date
 
 from django.conf import settings
 
-from .models import Course, Provider, Submission
+from . import gitops
+from .models import Course, GitLabSync, Provider, Submission, is_git_url
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +42,31 @@ class ProvisionResult:
     repo_name: str
     repo_url: str
     message: str = ""
+    clone_url: str = ""  # HTTPS clone URL (no credentials)
+
+
+def _description(course: Course, submission: Submission) -> str:
+    return (
+        f"Private repo for {course.program}{course.number} "
+        f"({course.semester} {course.year}) created for "
+        f"{submission.first_name} {submission.last_name}"
+    )
+
+
+def _repo_name(course: Course, submission: Submission) -> str:
+    """Same name on both hosts; {username} means the GitHub username when GitHub
+    is used, otherwise the GitLab username."""
+    username = (
+        submission.github_username if course.use_github else submission.gitlab_username
+    )
+    return course.repo_name_for(submission.first_name, submission.last_name, username)
+
+
+def _seed(source_url: str, dest_url: str, what: str) -> None:
+    try:
+        gitops.copy_repo(source_url, dest_url)
+    except gitops.GitError as exc:
+        raise ProvisionError(f"Could not copy {what}: {exc}")
 
 
 class BaseProvider:
@@ -45,14 +76,13 @@ class BaseProvider:
     def check_available(self, course: Course, submission: Submission) -> None:
         raise NotImplementedError
 
-    def provision(self, course: Course, submission: Submission) -> ProvisionResult:
-        raise NotImplementedError
-
 
 # --------------------------------------------------------------------------- #
 # GitHub
 # --------------------------------------------------------------------------- #
 class GitHubProvider(BaseProvider):
+    TEMPLATE_WAIT = 60  # seconds to wait for GitHub to finish generating a template
+
     def __init__(self, token: str | None = None, base_url: str | None = None):
         from github import Auth, Github
 
@@ -63,7 +93,7 @@ class GitHubProvider(BaseProvider):
             auth=Auth.Token(token), base_url=base_url or settings.GITHUB_API_URL
         )
 
-    # PyGithub is imported lazily so the GitLab-only deployments don't pay for it.
+    # PyGithub is imported lazily so GitLab-only deployments don't pay for it.
     @staticmethod
     def _gh_exc():
         from github import GithubException, UnknownObjectException
@@ -95,48 +125,43 @@ class GitHubProvider(BaseProvider):
     def check_available(self, course: Course, submission: Submission) -> None:
         _, Unknown = self._gh_exc()
         org = self._org(course)
-        repo_name = course.repo_name_for(
-            submission.first_name, submission.last_name, submission.username
-        )
+        repo_name = _repo_name(course, submission)
         try:
             org.get_repo(repo_name)
         except Unknown:
             return
         raise ProvisionError(
-            f"A repo named '{repo_name}' already exists for {course}. "
+            f"A GitHub repo named '{repo_name}' already exists for {course}. "
             "Contact your instructor if you need a new one."
         )
 
     def provision(self, course: Course, submission: Submission) -> ProvisionResult:
         GithubException, Unknown = self._gh_exc()
         org = self._org(course)
-        repo_name = course.repo_name_for(
-            submission.first_name, submission.last_name, submission.username
-        )
-        description = (
-            f"Private repo for {course.program}{course.number} "
-            f"({course.semester} {course.year}) created for "
-            f"{submission.first_name} {submission.last_name}"
-        )
+        repo_name = _repo_name(course, submission)
+        description = _description(course, submission)
 
         try:
-            user = self.gh.get_user(submission.username)
+            user = self.gh.get_user(submission.github_username)
         except Unknown:
-            raise ProvisionError(f"GitHub user '{submission.username}' was not found.")
+            raise ProvisionError(
+                f"GitHub user '{submission.github_username}' was not found."
+            )
 
         # 1. Team for the student (reused if it already exists with them in it).
         team = self._get_or_create_team(org, submission, user)
 
-        # 2. Repo: from a template, or empty.
+        # 2. Repo: from a template, from a starter git URL, or empty.
         try:
             org.get_repo(repo_name)
-            raise ProvisionError(f"Repo '{repo_name}' already exists.")
+            raise ProvisionError(f"GitHub repo '{repo_name}' already exists.")
         except Unknown:
             pass
 
+        starter = course.starter_repo
         try:
-            if course.starter_repo:
-                template = self._template(org, course.starter_repo)
+            if starter and not is_git_url(starter):
+                template = self._template(org, starter)
                 repo = org.create_repo_from_template(
                     repo_name, template, description=description, private=True
                 )
@@ -152,6 +177,11 @@ class GitHubProvider(BaseProvider):
             logger.exception("GitHub repo creation failed for %s", repo_name)
             raise ProvisionError(f"GitHub could not create the repo: {_gh_msg(exc)}")
 
+        if starter and is_git_url(starter):
+            _seed(starter, repo.clone_url, "the starter code into GitHub")
+        elif starter:
+            self._wait_for_content(repo)
+
         # 3. Access for the student team, then the TA team (if present).
         team.update_team_repository(repo, course.student_permission)
         if course.ta_team:
@@ -164,11 +194,26 @@ class GitHubProvider(BaseProvider):
         return ProvisionResult(
             repo_name=repo.name,
             repo_url=repo.html_url,
+            clone_url=repo.clone_url,
             message=(
-                f"Created {repo.full_name}. Check your email or "
-                f"{course.resolved_org_url} to accept the organization invitation."
+                f"Created {repo.full_name}. Accept the organization invitation by email "
+                f"or at {course.github_url}."
             ),
         )
+
+    def _wait_for_content(self, repo) -> None:
+        """GitHub generates template repos asynchronously; wait until it's done so a
+        GitLab copy or mirror doesn't start from an empty repo."""
+        GithubException, _ = self._gh_exc()
+        deadline = time.monotonic() + self.TEMPLATE_WAIT
+        while time.monotonic() < deadline:
+            try:
+                if repo.get_branches().totalCount > 0:
+                    return
+            except GithubException:
+                pass
+            time.sleep(2)
+        logger.warning("Template content for %s not ready after %ss", repo.full_name, self.TEMPLATE_WAIT)
 
     def _template(self, org, starter: str):
         _, Unknown = self._gh_exc()
@@ -233,8 +278,8 @@ def _gh_msg(exc) -> str:
 # GitLab
 # --------------------------------------------------------------------------- #
 class GitLabProvider(BaseProvider):
-    """Mirrors the Go version: one private subgroup per student under the course's
-    parent group, with one project per semester inside it."""
+    """Mirrors the old versions: one private subgroup per student under the
+    course's parent group, with one project per semester inside it."""
 
     def __init__(self, token: str | None = None, url: str | None = None):
         import gitlab
@@ -283,31 +328,36 @@ class GitLabProvider(BaseProvider):
         sub = self._subgroup(parent, self.subgroup_path(course, submission))
         if sub is None:
             return
-        repo_name = course.repo_name_for(
-            submission.first_name, submission.last_name, submission.username
-        )
+        repo_name = _repo_name(course, submission)
         if any(p.path == repo_name for p in sub.projects.list(get_all=True)):
             raise ProvisionError(
                 f"A GitLab project named '{repo_name}' already exists for {course}. "
                 "Contact your instructor if you need a new one."
             )
 
-    def provision(self, course: Course, submission: Submission) -> ProvisionResult:
+    def provision(
+        self,
+        course: Course,
+        submission: Submission,
+        github: ProvisionResult | None = None,
+    ) -> ProvisionResult:
+        """Create the student's GitLab project.
+
+        ``github`` is the student's freshly created GitHub repo (both-host
+        courses). The project then mirrors it or gets a one-time copy of it;
+        otherwise it's seeded from the course's starter git URL, if any.
+        """
         gle = self.gitlab.exceptions
-        user = self._user(submission.username)
+        user = self._user(submission.gitlab_username)
         if user is None:
-            raise ProvisionError(f"GitLab user '{submission.username}' was not found.")
+            raise ProvisionError(
+                f"GitLab user '{submission.gitlab_username}' was not found."
+            )
 
         parent = self._parent(course)
         sub_path = self.subgroup_path(course, submission)
-        repo_name = course.repo_name_for(
-            submission.first_name, submission.last_name, submission.username
-        )
-        description = (
-            f"Private repo for {course.program}{course.number} "
-            f"({course.semester} {course.year}) created for "
-            f"{submission.first_name} {submission.last_name}"
-        )
+        repo_name = github.repo_name if github else _repo_name(course, submission)
+        description = _description(course, submission)
 
         # 1. Student subgroup (reused across semesters if it's theirs).
         sub = self._subgroup(parent, sub_path)
@@ -324,6 +374,9 @@ class GitLabProvider(BaseProvider):
                 )
             except gle.GitlabCreateError as exc:
                 raise ProvisionError(f"GitLab could not create your group: {exc}")
+            # Add the student right away, so a retry after a later failure
+            # recognises this subgroup as theirs.
+            self._set_membership(sub, user.id, course.gitlab_access_expires)
         else:
             member_ids = {m.id for m in sub.members_all.list(get_all=True)}
             if user.id not in member_ids:
@@ -331,34 +384,75 @@ class GitLabProvider(BaseProvider):
                     f"GitLab group '{sub_path}' already exists for a different "
                     "account. Contact your instructor."
                 )
+            # Theirs from an earlier semester or attempt: refresh access and expiry.
+            self._set_membership(sub, user.id, course.gitlab_access_expires)
 
-        # 2. Project for this semester.
-        if any(p.path == repo_name for p in sub.projects.list(get_all=True)):
-            raise ProvisionError(f"GitLab project '{repo_name}' already exists.")
-        params = {
-            "name": repo_name,
-            "path": repo_name,
-            "namespace_id": sub.id,
-            "visibility": "private",
-            "description": description,
-            "issues_enabled": True,
-            "wiki_enabled": True,
-        }
-        if course.starter_repo:
-            params["import_url"] = course.starter_repo
-        try:
-            project = self.gl.projects.create(params)
-        except gle.GitlabCreateError as exc:
-            raise ProvisionError(f"GitLab could not create the project: {exc}")
+        # 2. Project for this semester. The API refuses new requests when it
+        # already exists, so finding it here means an earlier attempt of this
+        # request created it and then failed: reuse it and finish the setup.
+        existing = [p for p in sub.projects.list(get_all=True) if p.path == repo_name]
+        if existing:
+            project = self.gl.projects.get(existing[0].id)
+        else:
+            project = self._create_project(sub, repo_name, description)
 
-        # 3. Make the student a maintainer of their subgroup.
-        self._set_membership(sub, user.id, course.gitlab_access_expires)
+        # 3. Fill it: mirror/copy of the GitHub repo, or the starter code.
+        note = ""
+        if github and course.gitlab_sync == GitLabSync.MIRROR:
+            self._pull_mirror(project, github.clone_url)
+            note = " It mirrors your GitHub repo: push to GitHub and GitLab follows."
+        elif github:
+            _seed(github.clone_url, project.http_url_to_repo, "your GitHub repo into GitLab")
+        elif course.starter_repo and is_git_url(course.starter_repo):
+            _seed(course.starter_repo, project.http_url_to_repo, "the starter code into GitLab")
 
         return ProvisionResult(
             repo_name=project.path,
             repo_url=project.web_url,
-            message=f"Created {project.path_with_namespace}.",
+            clone_url=project.http_url_to_repo,
+            message=f"Created {project.path_with_namespace}.{note}",
         )
+
+    def _create_project(self, sub, repo_name: str, description: str):
+        try:
+            return self.gl.projects.create(
+                {
+                    "name": repo_name,
+                    "path": repo_name,
+                    "namespace_id": sub.id,
+                    "visibility": "private",
+                    "description": description,
+                    "issues_enabled": True,
+                    "wiki_enabled": True,
+                }
+            )
+        except self.gitlab.exceptions.GitlabCreateError as exc:
+            raise ProvisionError(f"GitLab could not create the project: {exc}")
+
+    def _pull_mirror(self, project, source_url: str) -> None:
+        """Configure a pull mirror of the GitHub repo (GitLab Premium/Ultimate)."""
+        gle = self.gitlab.exceptions
+        token = gitops.github_token_for_reading()
+        try:
+            project.pull_mirror.create(
+                {
+                    "url": source_url,
+                    "auth_method": "password",
+                    "auth_user": "x-access-token",
+                    "auth_password": token,
+                    "enabled": True,
+                    "mirror_trigger_builds": True,
+                }
+            )
+            project.pull_mirror.start()
+        except (gle.GitlabCreateError, gle.GitlabUpdateError) as exc:
+            msg = str(exc)
+            if "403" in msg or "Premium" in msg or "license" in msg.lower():
+                msg = (
+                    "pull mirroring needs GitLab Premium or Ultimate. Ask your "
+                    "instructor to switch this course to 'copy once'."
+                )
+            raise ProvisionError(f"GitLab could not set up the mirror: {msg}")
 
     def _set_membership(self, group, user_id: int, expires: date | None):
         gle = self.gitlab.exceptions
@@ -367,9 +461,18 @@ class GitLabProvider(BaseProvider):
         if expires:
             data["expires_at"] = expires.isoformat()
         try:
+            current = group.members_all.get(user_id)
+        except gle.GitlabGetError:
+            current = None
+        if current is not None and current.access_level >= level:
+            # Already has this access or more, e.g. an instructor who owns the
+            # parent group or the token's own account. GitLab refuses to set a
+            # subgroup role lower than an inherited one, so leave it alone.
+            return
+        try:
             group.members.create(data)
         except gle.GitlabCreateError:
-            # Already a direct member: refresh their access and expiry.
+            # Already a direct member with less access: raise it and refresh the expiry.
             member = group.members.get(user_id)
             member.access_level = level
             if expires:

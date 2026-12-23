@@ -1,5 +1,6 @@
 // Flow:
-//   test/token -> test/{github|gitlab}/username -> POST submissions (202, queued)
+//   test/token -> test/github/username and/or test/gitlab/username
+//   -> POST submissions (202, queued)
 //   -> poll GET submissions/<id> until "succeeded" or "failed".
 // The repo is created by a background worker on the server.
 import 'package:flutter/material.dart';
@@ -23,22 +24,27 @@ class _MyRepoFormState extends State<RepoForm> {
 
   final _fnamecontroller = TextEditingController();
   final _lnamecontroller = TextEditingController();
-  final _usernamecontroller = TextEditingController();
+  final _githubcontroller = TextEditingController();
+  final _gitlabcontroller = TextEditingController();
   final _tokencontroller = TextEditingController();
 
   bool _busy = false;
   String? _progress;
   String? _error;
 
-  bool get _isGitHub => widget.course['github'] == true;
-  String get _provider => _isGitHub ? 'github' : 'gitlab';
-  String get _host => _isGitHub ? 'GitHub' : 'GitLab';
+  bool get _useGitHub => widget.course['github'] == true;
+  bool get _useGitLab => widget.course['gitlab'] == true;
+  String get _hosts => [
+        if (_useGitHub) 'GitHub',
+        if (_useGitLab) 'GitLab',
+      ].join(' and ');
 
   @override
   void dispose() {
     _fnamecontroller.dispose();
     _lnamecontroller.dispose();
-    _usernamecontroller.dispose();
+    _githubcontroller.dispose();
+    _gitlabcontroller.dispose();
     _tokencontroller.dispose();
     super.dispose();
   }
@@ -58,13 +64,20 @@ class _MyRepoFormState extends State<RepoForm> {
     final api = widget.api;
     final courseId = widget.course['id'] as int;
     final token = _tokencontroller.text.trim();
-    final username = _usernamecontroller.text.trim();
+    final githubUsername = _githubcontroller.text.trim();
+    final gitlabUsername = _gitlabcontroller.text.trim();
 
     _setProgress('Checking course token…');
     await api.testToken(courseId, token);
 
-    _setProgress('Checking $_host username…');
-    await api.testUsername(_provider, username);
+    if (_useGitHub) {
+      _setProgress('Checking GitHub username…');
+      await api.testUsername('github', githubUsername);
+    }
+    if (_useGitLab) {
+      _setProgress('Checking GitLab username…');
+      await api.testUsername('gitlab', gitlabUsername);
+    }
 
     _setProgress('Submitting request…');
     Map<String, dynamic> submission;
@@ -73,7 +86,8 @@ class _MyRepoFormState extends State<RepoForm> {
         'id': courseId,
         'firstname': _fnamecontroller.text.trim(),
         'lastname': _lnamecontroller.text.trim(),
-        '${_provider}username': username,
+        if (_useGitHub) 'githubusername': githubUsername,
+        if (_useGitLab) 'gitlabusername': gitlabUsername,
         'coursetoken': token,
       });
     } on ApiException catch (e) {
@@ -93,12 +107,12 @@ class _MyRepoFormState extends State<RepoForm> {
       }
     }
 
-    _setProgress('Creating your repo… this can take a minute.');
+    _setProgress('Creating your repo… this can take a minute or two.');
     final result = await api.waitForSubmission(
       submission['id'] as String,
       onUpdate: (s) {
         if (s['status'] == 'running') {
-          _setProgress('Creating your repo on $_host…');
+          _setProgress('Creating your repo on $_hosts…');
         }
       },
     );
@@ -121,7 +135,8 @@ class _MyRepoFormState extends State<RepoForm> {
       if (!mounted) return;
       _fnamecontroller.clear();
       _lnamecontroller.clear();
-      _usernamecontroller.clear();
+      _githubcontroller.clear();
+      _gitlabcontroller.clear();
       _tokencontroller.clear();
       await Navigator.push(
         context,
@@ -192,16 +207,27 @@ class _MyRepoFormState extends State<RepoForm> {
                           ),
                           validator: _textValidator,
                         ),
-                        TextFormField(
-                          controller: _usernamecontroller,
-                          enabled: !_busy,
-                          autofillHints: const [AutofillHints.username],
-                          decoration: InputDecoration(
-                            icon: const Icon(Icons.code),
-                            labelText: '$_host Username *',
+                        if (_useGitHub)
+                          TextFormField(
+                            controller: _githubcontroller,
+                            enabled: !_busy,
+                            autofillHints: const [AutofillHints.username],
+                            decoration: const InputDecoration(
+                              icon: Icon(Icons.code),
+                              labelText: 'GitHub Username *',
+                            ),
+                            validator: _textValidator,
                           ),
-                          validator: _textValidator,
-                        ),
+                        if (_useGitLab)
+                          TextFormField(
+                            controller: _gitlabcontroller,
+                            enabled: !_busy,
+                            decoration: const InputDecoration(
+                              icon: Icon(Icons.code),
+                              labelText: 'GitLab Username *',
+                            ),
+                            validator: _textValidator,
+                          ),
                         TextFormField(
                           controller: _tokencontroller,
                           enabled: !_busy,

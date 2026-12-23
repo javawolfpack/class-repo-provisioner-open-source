@@ -4,9 +4,10 @@ GET  /api/courses                   active courses
 POST /api/test/token                {id, coursetoken}           -> 200 / 403
 POST /api/test/github/username      {githubusername}            -> 200 / 404
 POST /api/test/gitlab/username      {gitlabusername}            -> 200 / 404
-POST /api/submissions               {id, firstname, lastname, githubusername|gitlabusername, coursetoken}
+POST /api/submissions               {id, firstname, lastname, githubusername, gitlabusername, coursetoken}
+                                    (each username required if the course uses that host)
                                                                 -> 202 {id, status, ...}
-GET  /api/submissions/<uuid>        -> {id, status, message, repo_url, ...}
+GET  /api/submissions/<uuid>        -> {id, status, message, repo_url, github_repo_url, gitlab_repo_url, ...}
 GET  /api/health                    -> {"status": "ok"}
 
 Field names match the old Go API so the Flutter app could keep its request bodies.
@@ -16,6 +17,7 @@ import logging
 import secrets
 
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from rest_framework import serializers, status
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
@@ -38,9 +40,12 @@ def error(msg: str, code: int) -> Response:
 class CourseSerializer(serializers.ModelSerializer):
     coursename = serializers.CharField(source="name")
     number = serializers.IntegerField()
-    github = serializers.SerializerMethodField()
-    gitlab = serializers.SerializerMethodField()
+    github = serializers.BooleanField(source="use_github")
+    gitlab = serializers.BooleanField(source="use_gitlab")
     orgurl = serializers.CharField(source="resolved_org_url")
+    githuburl = serializers.CharField(source="github_url")
+    gitlaburl = serializers.CharField(source="gitlab_url")
+    gitlabsync = serializers.SerializerMethodField()
 
     class Meta:
         model = Course
@@ -54,17 +59,19 @@ class CourseSerializer(serializers.ModelSerializer):
             "github",
             "gitlab",
             "orgurl",
+            "githuburl",
+            "gitlaburl",
+            "gitlabsync",
         )
 
-    def get_github(self, obj):
-        return obj.provider == Provider.GITHUB
-
-    def get_gitlab(self, obj):
-        return obj.provider == Provider.GITLAB
+    def get_gitlabsync(self, obj):
+        """How GitLab is filled when the course uses both hosts, else null."""
+        return obj.gitlab_sync if (obj.use_github and obj.use_gitlab) else None
 
 
 class SubmissionStatusSerializer(serializers.ModelSerializer):
     course = serializers.IntegerField(source="course_id")
+    repo_url = serializers.CharField(read_only=True)
 
     class Meta:
         model = Submission
@@ -75,6 +82,8 @@ class SubmissionStatusSerializer(serializers.ModelSerializer):
             "message",
             "repo_name",
             "repo_url",
+            "github_repo_url",
+            "gitlab_repo_url",
             "created",
             "updated",
         )
@@ -170,21 +179,25 @@ class SubmissionCreateView(APIView):
         if not token_ok(course, d["coursetoken"]):
             return error("Invalid course token.", status.HTTP_403_FORBIDDEN)
 
-        field = (
-            "githubusername" if course.provider == Provider.GITHUB else "gitlabusername"
-        )
-        username = d.get(field, "").strip()
-        if not username:
-            return error(
-                f"Your {course.get_provider_display()} username is required.",
-                status.HTTP_400_BAD_REQUEST,
-            )
+        usernames = {}
+        for provider in course.providers:
+            name = d.get(f"{provider}username", "").strip()
+            if not name:
+                return error(
+                    f"Your {Provider(provider).label} username is required.",
+                    status.HTTP_400_BAD_REQUEST,
+                )
+            usernames[provider] = name
 
-        existing = (
-            Submission.objects.filter(course=course, username__iexact=username)
-            .exclude(status=Submission.Status.FAILED)
-            .first()
+        live = Submission.objects.filter(course=course).exclude(
+            status=Submission.Status.FAILED
         )
+        match = Q()
+        if Provider.GITHUB in usernames:
+            match |= Q(github_username__iexact=usernames[Provider.GITHUB])
+        if Provider.GITLAB in usernames:
+            match |= Q(gitlab_username__iexact=usernames[Provider.GITLAB])
+        existing = live.filter(match).first()
         if existing:
             return Response(
                 {
@@ -199,25 +212,31 @@ class SubmissionCreateView(APIView):
             course=course,
             first_name=d["firstname"],
             last_name=d["lastname"],
-            username=username,
+            github_username=usernames.get(Provider.GITHUB, ""),
+            gitlab_username=usernames.get(Provider.GITLAB, ""),
         )
 
         # Fast feedback for the common failure cases before queueing.
-        try:
-            provider = get_provider(course.provider)
-            if not provider.user_exists(username):
+        for provider_name, username in usernames.items():
+            label = Provider(provider_name).label
+            try:
+                provider = get_provider(provider_name)
+                if not provider.user_exists(username):
+                    return error(
+                        f"{label} user '{username}' was not found.",
+                        status.HTTP_404_NOT_FOUND,
+                    )
+                provider.check_available(course, submission)
+            except ProviderNotConfigured as exc:
+                return error(str(exc), status.HTTP_503_SERVICE_UNAVAILABLE)
+            except ProvisionError as exc:
+                return error(str(exc), status.HTTP_409_CONFLICT)
+            except Exception:
+                logger.exception("%s pre-check failed for %s", label, username)
                 return error(
-                    f"{course.get_provider_display()} user '{username}' was not found.",
-                    status.HTTP_404_NOT_FOUND,
+                    f"Could not reach {label}. Please try again.",
+                    status.HTTP_502_BAD_GATEWAY,
                 )
-            provider.check_available(course, submission)
-        except ProviderNotConfigured as exc:
-            return error(str(exc), status.HTTP_503_SERVICE_UNAVAILABLE)
-        except ProvisionError as exc:
-            return error(str(exc), status.HTTP_409_CONFLICT)
-        except Exception:
-            logger.exception("Pre-check failed for %s", username)
-            return error("Could not reach the git host.", status.HTTP_502_BAD_GATEWAY)
 
         try:
             with transaction.atomic():

@@ -29,6 +29,11 @@ class StudentPermission(models.TextChoices):
     ADMIN = "admin", "Admin"
 
 
+class GitLabSync(models.TextChoices):
+    MIRROR = "mirror", "Mirror the GitHub repo (pull mirror; GitLab Premium/Ultimate)"
+    COPY = "copy", "Copy the GitHub repo once (any GitLab tier)"
+
+
 def name_part(value: str) -> str:
     """Turn a student's name into a repo-safe fragment, keeping its capitalization.
 
@@ -38,6 +43,10 @@ def name_part(value: str) -> str:
         unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode()
     )
     return re.sub(r"[^A-Za-z0-9]+", "-", ascii_value).strip("-") or "student"
+
+
+def is_git_url(value: str) -> bool:
+    return "://" in value or value.startswith("git@")
 
 
 class Course(models.Model):
@@ -55,33 +64,49 @@ class Course(models.Model):
         help_text="Shared secret given to students in lecture.",
     )
 
-    provider = models.CharField(
-        max_length=10, choices=Provider.choices, default=Provider.GITHUB
-    )
+    # --- Where repos are created (one or both) ---
+    use_github = models.BooleanField("create GitHub repos", default=True)
     github_org = models.CharField(
         "GitHub organization",
         max_length=100,
         blank=True,
         help_text="Organization login, e.g. CSUChico-CSCI440.",
     )
+    org_url = models.URLField(
+        "GitHub organization URL",
+        blank=True,
+        help_text="Link shown to students. Leave blank to derive it from the org.",
+    )
+    use_gitlab = models.BooleanField("create GitLab repos", default=False)
     gitlab_parent_group = models.CharField(
         "GitLab parent group",
         max_length=255,
         blank=True,
         help_text="Numeric group ID or full path, e.g. CSUChico/CSUC-CSCI644.",
     )
-    org_url = models.URLField(
-        "organization URL",
+    gitlab_group_url = models.URLField(
+        "GitLab group URL",
         blank=True,
-        help_text="Link shown to students after success. Leave blank to derive it "
-        "from the organization/group.",
+        help_text="Link shown to students. Leave blank to derive it from the group "
+        "path (required if you entered a numeric group ID).",
+    )
+    gitlab_sync = models.CharField(
+        "GitLab sync (GitHub + GitLab courses)",
+        max_length=10,
+        choices=GitLabSync.choices,
+        default=GitLabSync.MIRROR,
+        help_text="When both are enabled, the student works in GitHub and the GitLab "
+        "project is filled from their GitHub repo. Mirror keeps it in sync and runs "
+        "GitLab CI on each update.",
     )
 
+    # --- Repo options ---
     starter_repo = models.CharField(
         max_length=255,
         blank=True,
-        help_text="Optional. GitHub: a template repo name in the course org (or "
-        "owner/repo). GitLab: an HTTPS clone URL to import.",
+        help_text="Optional starter code. Either a git URL (https://…, copied into "
+        "every new repo) or the name of a GitHub template repo in the course org / "
+        "owner/repo (GitHub only).",
     )
     ta_team = models.CharField(
         "TA team",
@@ -117,8 +142,8 @@ class Course(models.Model):
         ordering = ["-year", "semester", "program", "number"]
         constraints = [
             models.UniqueConstraint(
-                fields=["program", "number", "semester", "year", "provider"],
-                name="unique_course_offering",
+                fields=["program", "number", "semester", "year"],
+                name="unique_course_term",
             )
         ]
 
@@ -126,28 +151,56 @@ class Course(models.Model):
         return f"{self.program} {self.number} {self.semester} {self.year}"
 
     def clean(self):
-        if self.provider == Provider.GITHUB and not self.github_org:
-            raise ValidationError({"github_org": "Required for GitHub courses."})
-        if self.provider == Provider.GITLAB and not self.gitlab_parent_group:
-            raise ValidationError(
-                {"gitlab_parent_group": "Required for GitLab courses."}
+        errors = {}
+        if not (self.use_github or self.use_gitlab):
+            errors["use_github"] = "Enable GitHub, GitLab, or both."
+        if self.use_github and not self.github_org:
+            errors["github_org"] = "Required when GitHub repos are enabled."
+        if self.use_gitlab and not self.gitlab_parent_group:
+            errors["gitlab_parent_group"] = "Required when GitLab repos are enabled."
+        if self.starter_repo and not is_git_url(self.starter_repo) and not self.use_github:
+            errors["starter_repo"] = (
+                "A template repo name only works with GitHub. Use a git URL instead."
             )
         pattern = self.repo_name_pattern or settings.REPO_NAME_PATTERN
         try:
             self._format_pattern(pattern, "A", "B", "user")
         except (KeyError, IndexError, ValueError) as exc:
-            raise ValidationError({"repo_name_pattern": f"Invalid pattern: {exc}"})
+            errors["repo_name_pattern"] = f"Invalid pattern: {exc}"
+        if errors:
+            raise ValidationError(errors)
+
+    @property
+    def providers(self) -> list[str]:
+        return [p for p, on in ((Provider.GITHUB, self.use_github), (Provider.GITLAB, self.use_gitlab)) if on]
+
+    @property
+    def hosts_label(self) -> str:
+        return " + ".join(Provider(p).label for p in self.providers)
+
+    @property
+    def github_url(self) -> str:
+        if not self.use_github:
+            return ""
+        if self.org_url:
+            return self.org_url
+        return f"{settings.GITHUB_WEB_URL.rstrip('/')}/{self.github_org}" if self.github_org else ""
+
+    @property
+    def gitlab_url(self) -> str:
+        if not self.use_gitlab:
+            return ""
+        if self.gitlab_group_url:
+            return self.gitlab_group_url
+        group = self.gitlab_parent_group
+        if group and not group.isdigit():
+            return f"{settings.GITLAB_URL.rstrip('/')}/{group}"
+        return ""
 
     @property
     def resolved_org_url(self) -> str:
-        if self.org_url:
-            return self.org_url
-        if self.provider == Provider.GITHUB and self.github_org:
-            return f"{settings.GITHUB_WEB_URL.rstrip('/')}/{self.github_org}"
-        if self.provider == Provider.GITLAB and self.gitlab_parent_group:
-            if not self.gitlab_parent_group.isdigit():
-                return f"{settings.GITLAB_URL.rstrip('/')}/{self.gitlab_parent_group}"
-        return ""
+        """The primary link shown to students (GitHub first)."""
+        return self.github_url or self.gitlab_url
 
     def _format_pattern(self, pattern, first, last, username):
         return pattern.format(
@@ -184,15 +237,16 @@ class Submission(models.Model):
     )
     first_name = models.CharField(max_length=100)
     last_name = models.CharField(max_length=100)
-    username = models.CharField(
-        max_length=100, help_text="GitHub or GitLab username, per the course provider."
-    )
+    github_username = models.CharField(max_length=100, blank=True)
+    gitlab_username = models.CharField(max_length=100, blank=True)
     status = models.CharField(
         max_length=10, choices=Status.choices, default=Status.QUEUED, db_index=True
     )
     message = models.TextField(blank=True)
     repo_name = models.CharField(max_length=100, blank=True)
-    repo_url = models.URLField(blank=True)
+    # Filled in as each host finishes, so a retry only redoes what's missing.
+    github_repo_url = models.URLField("GitHub repo", blank=True)
+    gitlab_repo_url = models.URLField("GitLab repo", blank=True)
     task_id = models.CharField(max_length=64, blank=True)
     created = models.DateTimeField(auto_now_add=True)
     updated = models.DateTimeField(auto_now=True)
@@ -200,16 +254,31 @@ class Submission(models.Model):
     class Meta:
         ordering = ["-created"]
         constraints = [
-            # One live (queued, running or succeeded) request per student per course.
-            # Failed requests don't count, so a student can try again.
-            # Usernames are case-insensitive on GitHub and GitLab.
+            # One live (queued, running or succeeded) request per account per course.
+            # Failed requests don't count, so a student can try again. Usernames are
+            # case-insensitive on GitHub and GitLab.
             models.UniqueConstraint(
                 F("course"),
-                Lower("username"),
-                condition=~Q(status="failed"),
-                name="one_active_submission_per_student",
-            )
+                Lower("github_username"),
+                condition=~Q(status="failed") & ~Q(github_username=""),
+                name="one_active_submission_per_github_user",
+            ),
+            models.UniqueConstraint(
+                F("course"),
+                Lower("gitlab_username"),
+                condition=~Q(status="failed") & ~Q(gitlab_username=""),
+                name="one_active_submission_per_gitlab_user",
+            ),
         ]
 
     def __str__(self):
-        return f"{self.username} → {self.course} ({self.status})"
+        return f"{self.display_username} → {self.course} ({self.status})"
+
+    @property
+    def display_username(self) -> str:
+        return " / ".join(u for u in (self.github_username, self.gitlab_username) if u)
+
+    @property
+    def repo_url(self) -> str:
+        """Primary repo link (GitHub first)."""
+        return self.github_repo_url or self.gitlab_repo_url
