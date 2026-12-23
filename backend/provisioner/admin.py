@@ -51,6 +51,7 @@ class CourseAdmin(admin.ModelAdmin):
             {
                 "fields": (
                     "starter_repo",
+                    "returning_students",
                     "ta_team",
                     "student_permission",
                     "gitlab_access_expires",

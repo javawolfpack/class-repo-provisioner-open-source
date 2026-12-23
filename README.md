@@ -51,6 +51,17 @@ git URL. With a URL, the worker clones it and pushes it into each new repo (GitH
 old source-import API no longer exists). Private starters on your GitHub or GitLab
 host are read with the configured tokens.
 
+**Returning students** (retaking a course, or continuing a sequence in the same org
+or group) are handled per course with the **Returning students** setting:
+
+- **Create a new repo** (default): they get a fresh repo for this term, with starter
+  code if the course has any. Their existing team or subgroup is reused.
+- **Rename their previous repo**: their most recent repo for this course from an
+  earlier term is renamed to this term's name and unarchived, so their earlier work
+  carries over and no starter code is added. On GitLab, the matching project is
+  renamed too and its mirror is pointed at the renamed GitHub repo. If no earlier
+  repo is found, a new one is created as usual.
+
 Requests are queued and handled by the worker. The web app shows progress and
 links to the new repo(s) when they're done. Each GitHub/GitLab account can have
 one live request per course. If a request fails partway (say, GitHub worked and

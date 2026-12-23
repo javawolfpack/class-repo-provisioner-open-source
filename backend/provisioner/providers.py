@@ -24,7 +24,14 @@ from datetime import date
 from django.conf import settings
 
 from . import gitops
-from .models import Course, GitLabSync, Provider, Submission, is_git_url
+from .models import (
+    Course,
+    GitLabSync,
+    Provider,
+    ReturningStudents,
+    Submission,
+    is_git_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +50,16 @@ class ProvisionResult:
     repo_url: str
     message: str = ""
     clone_url: str = ""  # HTTPS clone URL (no credentials)
+
+
+def _previous_term_match(course: Course, submission: Submission, current: str):
+    """Return a function telling whether a repo name is this student's repo for
+    this course from a different term (None unless the course renames)."""
+    if course.returning_students != ReturningStudents.RENAME:
+        return None
+    username = submission.github_username or submission.gitlab_username
+    regex = course.any_term_repo_regex(submission.first_name, submission.last_name, username)
+    return lambda name: bool(regex.fullmatch(name)) and name.lower() != current.lower()
 
 
 def _description(course: Course, submission: Submission) -> str:
@@ -158,6 +175,21 @@ class GitHubProvider(BaseProvider):
         except Unknown:
             pass
 
+        previous = self._previous_repo(team, course, submission, repo_name)
+        if previous is not None:
+            old_name = previous.full_name
+            repo = self._rename(previous, repo_name, description)
+            self._grant_access(org, team, repo, course)
+            return ProvisionResult(
+                repo_name=repo.name,
+                repo_url=repo.html_url,
+                clone_url=repo.clone_url,
+                message=(
+                    f"Renamed your earlier repo {old_name} to "
+                    f"{repo.full_name}; your earlier work is still there."
+                ),
+            )
+
         starter = course.starter_repo
         try:
             if starter and not is_git_url(starter):
@@ -183,13 +215,7 @@ class GitHubProvider(BaseProvider):
             self._wait_for_content(repo)
 
         # 3. Access for the student team, then the TA team (if present).
-        team.update_team_repository(repo, course.student_permission)
-        if course.ta_team:
-            ta = self._find_team(org, course.ta_team)
-            if ta is not None:
-                ta.update_team_repository(repo, "push")
-            else:
-                logger.info("No '%s' team in %s; skipping", course.ta_team, org.login)
+        self._grant_access(org, team, repo, course)
 
         return ProvisionResult(
             repo_name=repo.name,
@@ -200,6 +226,39 @@ class GitHubProvider(BaseProvider):
                 f"or at {course.github_url}."
             ),
         )
+
+    def _grant_access(self, org, team, repo, course: Course) -> None:
+        team.update_team_repository(repo, course.student_permission)
+        if course.ta_team:
+            ta = self._find_team(org, course.ta_team)
+            if ta is not None:
+                ta.update_team_repository(repo, "push")
+            else:
+                logger.info("No '%s' team in %s; skipping", course.ta_team, org.login)
+
+    def _previous_repo(self, team, course: Course, submission: Submission, repo_name: str):
+        """The student's most recent repo from an earlier term, found among the
+        repos their team can reach, when the course renames instead."""
+        matches = _previous_term_match(course, submission, repo_name)
+        if matches is None:
+            return None
+        found = [r for r in team.get_repos() if matches(r.name)]
+        return max(found, key=lambda r: r.created_at) if found else None
+
+    def _rename(self, repo, new_name: str, description: str):
+        GithubException, _ = self._gh_exc()
+        old_name = repo.full_name
+        try:
+            if repo.archived:
+                # Archived repos are read-only, so unarchive before renaming.
+                repo.edit(archived=False)
+            repo.edit(name=new_name, description=description)
+        except GithubException as exc:
+            logger.exception("GitHub rename failed for %s", old_name)
+            raise ProvisionError(
+                f"GitHub could not rename your earlier repo {old_name}: {_gh_msg(exc)}"
+            )
+        return repo
 
     def _wait_for_content(self, repo) -> None:
         """GitHub generates template repos asynchronously; wait until it's done so a
@@ -390,17 +449,28 @@ class GitLabProvider(BaseProvider):
         # 2. Project for this semester. The API refuses new requests when it
         # already exists, so finding it here means an earlier attempt of this
         # request created it and then failed: reuse it and finish the setup.
-        existing = [p for p in sub.projects.list(get_all=True) if p.path == repo_name]
+        projects = sub.projects.list(get_all=True)
+        existing = [p for p in projects if p.path == repo_name]
+        previous = None
         if existing:
             project = self.gl.projects.get(existing[0].id)
         else:
-            project = self._create_project(sub, repo_name, description)
+            previous = self._previous_project(projects, course, submission, repo_name)
+            if previous is not None:
+                old_path = previous.path
+                project = self._rename(previous, repo_name, description)
+            else:
+                project = self._create_project(sub, repo_name, description)
 
-        # 3. Fill it: mirror/copy of the GitHub repo, or the starter code.
-        note = ""
+        # 3. Fill it: mirror/copy of the GitHub repo, or the starter code. A
+        # renamed project keeps its content; a mirror is pointed at the
+        # (possibly renamed) GitHub repo.
+        note = f" Renamed from {old_path}; your earlier work is still there." if previous else ""
         if github and course.gitlab_sync == GitLabSync.MIRROR:
             self._pull_mirror(project, github.clone_url)
-            note = " It mirrors your GitHub repo: push to GitHub and GitLab follows."
+            note += " It mirrors your GitHub repo: push to GitHub and GitLab follows."
+        elif previous is not None:
+            pass
         elif github:
             _seed(github.clone_url, project.http_url_to_repo, "your GitHub repo into GitLab")
         elif course.starter_repo and is_git_url(course.starter_repo):
@@ -412,6 +482,31 @@ class GitLabProvider(BaseProvider):
             clone_url=project.http_url_to_repo,
             message=f"Created {project.path_with_namespace}.{note}",
         )
+
+    def _previous_project(self, projects, course: Course, submission: Submission, repo_name: str):
+        matches = _previous_term_match(course, submission, repo_name)
+        if matches is None:
+            return None
+        found = [p for p in projects if matches(p.path)]
+        if not found:
+            return None
+        return self.gl.projects.get(max(found, key=lambda p: p.created_at).id)
+
+    def _rename(self, project, new_name: str, description: str):
+        gle = self.gitlab.exceptions
+        old_path = project.path
+        try:
+            if getattr(project, "archived", False):
+                project.unarchive()  # python-gitlab reports failures as GitlabDeleteError
+            project.name = new_name
+            project.path = new_name
+            project.description = description
+            project.save()
+        except (gle.GitlabUpdateError, gle.GitlabDeleteError) as exc:
+            raise ProvisionError(
+                f"GitLab could not rename your earlier project {old_path}: {exc}"
+            )
+        return project
 
     def _create_project(self, sub, repo_name: str, description: str):
         try:

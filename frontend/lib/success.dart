@@ -52,6 +52,7 @@ class SuccessPage extends StatelessWidget {
     final githubRepo = _str(submission, 'github_repo_url');
     final gitlabRepo = _str(submission, 'gitlab_repo_url');
     final sync = course['gitlabsync'];
+    final renamed = _str(submission, 'message').contains('Renamed');
 
     return Scaffold(
       appBar: AppBar(
@@ -75,6 +76,10 @@ class SuccessPage extends StatelessWidget {
                 Text('${course['coursename']}',
                     textAlign: TextAlign.center,
                     style: const TextStyle(fontSize: 24.0)),
+                if (renamed)
+                  _note('You already had a repo from an earlier term of this '
+                      'course, so it was renamed for this term. Your earlier '
+                      'work is still in it.'),
                 if (useGitHub)
                   _note('Make sure to visit the $label organization on GitHub '
                       'within a week (7 days) to accept your invitation.'),

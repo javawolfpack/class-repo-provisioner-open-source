@@ -34,6 +34,21 @@ class GitLabSync(models.TextChoices):
     COPY = "copy", "Copy the GitHub repo once (any GitLab tier)"
 
 
+class ReturningStudents(models.TextChoices):
+    NEW = "new", "Create a new repo for this term"
+    RENAME = "rename", "Rename their previous repo to this term's name"
+
+
+# Stand-ins for the term placeholders when building a regex that matches a
+# student's repo names from any term. Letters only, so name cleaning keeps them.
+_TERM_TOKENS = {
+    "semester": ("Qzsemesterqz", r"(?:Spring|Summer|Fall|Winter)"),
+    "semester_code": ("Qzsemcodeqz", r"[SFW]"),
+    "year": ("Qzyearqz", r"\d{4}"),
+    "yy": ("Qzyyqz", r"\d{2}"),
+}
+
+
 def name_part(value: str) -> str:
     """Turn a student's name into a repo-safe fragment, keeping its capitalization.
 
@@ -128,6 +143,15 @@ class Course(models.Model):
         blank=True,
         help_text="Optional date the student's GitLab membership expires.",
     )
+    returning_students = models.CharField(
+        max_length=10,
+        choices=ReturningStudents.choices,
+        default=ReturningStudents.NEW,
+        help_text="For students who already have a repo from an earlier term of this "
+        "course in the same GitHub org or GitLab group (e.g. retaking it). 'Rename' "
+        "keeps their earlier work, unarchives it, and adds no starter code; if no "
+        "earlier repo is found, a new one is created.",
+    )
     repo_name_pattern = models.CharField(
         max_length=200,
         blank=True,
@@ -220,8 +244,29 @@ class Course(models.Model):
         name = self._format_pattern(
             pattern, name_part(first_name), name_part(last_name), username
         )
-        # GitHub/GitLab allow letters, digits, '.', '-', '_'.
-        return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.")[:100]
+        return _clean_repo_name(name)
+
+    def any_term_repo_regex(self, first_name: str, last_name: str, username: str):
+        """A regex matching this student's repo name for this course in any term,
+        used to find an earlier term's repo to rename."""
+        pattern = self.repo_name_pattern or settings.REPO_NAME_PATTERN
+        name = pattern.format(
+            program=self.program,
+            number=self.number,
+            first=name_part(first_name),
+            last=name_part(last_name),
+            username=username,
+            **{key: token for key, (token, _) in _TERM_TOKENS.items()},
+        )
+        regex = re.escape(_clean_repo_name(name))
+        for token, term_regex in _TERM_TOKENS.values():
+            regex = regex.replace(token, term_regex)
+        return re.compile(regex, re.IGNORECASE)
+
+
+def _clean_repo_name(name: str) -> str:
+    # GitHub/GitLab allow letters, digits, '.', '-', '_'.
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.")[:100]
 
 
 class Submission(models.Model):
