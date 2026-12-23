@@ -1,0 +1,69 @@
+# Class Repo Provisioner: copy .env.example to .env, edit it, then:
+#   docker compose up -d --build
+# App:   http://localhost:${HTTP_PORT:-8080}/
+# Admin: http://localhost:${HTTP_PORT:-8080}/admin/
+
+x-backend: &backend
+  build: ./backend
+  image: class-repo-provisioner-backend
+  restart: unless-stopped
+  env_file: .env
+  environment:
+    DATABASE_URL: postgres://${POSTGRES_USER:-provisioner}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-provisioner}
+  depends_on:
+    db:
+      condition: service_healthy
+
+services:
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-provisioner}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-provisioner}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Django API + admin (gunicorn). Runs migrations on start.
+  web:
+    <<: *backend
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-provisioner}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-provisioner}
+      RUN_MIGRATIONS: "1"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # Django 6 Tasks worker: creates the repos (replaces Celery + Redis).
+  worker:
+    <<: *backend
+    command: ["python", "manage.py", "db_worker", "--no-reload"]
+    depends_on:
+      web:
+        condition: service_healthy
+
+  # NGINX serving the Flutter web app, proxying /api, /admin, /static to web.
+  nginx:
+    build:
+      context: ./frontend
+      args:
+        API_BASE_URL: ${API_BASE_URL:-}
+        APP_TITLE: ${APP_TITLE:-Class Repo Provisioner}
+    image: class-repo-provisioner-frontend
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-8080}:80"
+    depends_on:
+      web:
+        condition: service_healthy
+
+volumes:
+  pgdata:
