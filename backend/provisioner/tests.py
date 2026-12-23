@@ -66,6 +66,13 @@ class ModelTests(TestCase):
             course.repo_name_for("Mary Ann", "O'Neil", "x"), "CSCI440-F26-Mary-Ann-O-Neil"
         )
 
+    def test_any_term_regex_matches_only_this_students_repo_for_this_course(self):
+        regex = make_course().any_term_repo_regex("Ada", "Lovelace", "octocat")
+        for name in ("CSCI440-S26-Ada-Lovelace", "CSCI440-F25-ada-lovelace", "CSCI440-W19-Ada-Lovelace"):
+            self.assertTrue(regex.fullmatch(name), name)
+        for name in ("CSCI211-S26-Ada-Lovelace", "CSCI440-S26-Ada-Lovelacey", "CSCI440-S26-Ada-Lovelace-old"):
+            self.assertFalse(regex.fullmatch(name), name)
+
     def test_name_part_strips_accents_and_keeps_case(self):
         self.assertEqual(name_part("José  McDonald"), "Jose-McDonald")
         self.assertEqual(name_part("   "), "student")
@@ -369,6 +376,56 @@ class GitHubProviderTests(TestCase):
         self.assertEqual(result.repo_url, self.repo.html_url)
         self.assertEqual(result.clone_url, self.repo.clone_url)
 
+    def _returning_student(self):
+        """Ada already has a team from earlier terms, with repos from two of them."""
+        from datetime import datetime
+
+        self.course.returning_students = "rename"
+        self.course.starter_repo = "starter-repo"
+        team = mock.MagicMock(slug="ada-lovelace")
+        team.name = "Ada Lovelace"
+        self.org.get_teams.return_value = [self.ta, team]
+
+        def repo(name, created, archived=False):
+            r = mock.MagicMock(created_at=datetime(*created), archived=archived)
+            r.name, r.full_name = name, f"Example-CSCI440/{name}"
+            return r
+
+        older = repo("CSCI440-F25-Ada-Lovelace", (2025, 8, 20))
+        latest = repo("CSCI440-S26-Ada-Lovelace", (2026, 1, 22), archived=True)
+        other = repo("CSCI211-S26-Ada-Lovelace", (2026, 1, 23))
+        team.get_repos.return_value = [older, latest, other]
+        return team, latest
+
+    def test_returning_student_gets_latest_earlier_repo_renamed(self):
+        team, latest = self._returning_student()
+        result = self.provider.provision(self.course, self.sub)
+        latest.edit.assert_has_calls([
+            mock.call(archived=False),
+            mock.call(name="CSCI440-F26-Ada-Lovelace", description=mock.ANY),
+        ])
+        self.org.create_repo.assert_not_called()
+        self.org.create_repo_from_template.assert_not_called()
+        team.update_team_repository.assert_called_once_with(latest, "maintain")
+        self.ta.update_team_repository.assert_called_once_with(latest, "push")
+        self.assertIn("Renamed your earlier repo Example-CSCI440/CSCI440-S26-Ada-Lovelace", result.message)
+
+    def test_returning_student_without_earlier_repo_gets_new_one(self):
+        team, _ = self._returning_student()
+        team.get_repos.return_value = []
+        self.course.starter_repo = ""
+        self.provider.provision(self.course, self.sub)
+        self.org.create_repo.assert_called_once()
+
+    def test_new_repo_mode_ignores_earlier_repos(self):
+        team, latest = self._returning_student()
+        self.course.returning_students = "new"
+        self.course.starter_repo = ""
+        self.provider.provision(self.course, self.sub)
+        latest.edit.assert_not_called()
+        team.get_repos.assert_not_called()
+        self.org.create_repo.assert_called_once()
+
     def test_uses_template_when_starter_is_a_name(self):
         self.course.starter_repo = "starter-repo"
         template = self.gh.get_repo.return_value
@@ -508,6 +565,32 @@ class GitLabProviderTests(TestCase):
         self.provider.gl.projects.create.assert_not_called()
         self.provider.gl.projects.get.assert_called_once_with(9)
         self.project.pull_mirror.create.assert_called_once()
+
+    def test_returning_student_gets_earlier_project_renamed_and_mirror_repointed(self):
+        self.course.returning_students = "rename"
+        existing_sub = mock.MagicMock(id=2)
+        existing_sub.members_all.list.return_value = [mock.MagicMock(id=7)]
+        existing_sub.members_all.get.side_effect = None
+        existing_sub.members_all.get.return_value = mock.MagicMock(
+            access_level=self.provider.gitlab.const.AccessLevel.MAINTAINER
+        )
+        existing_sub.projects.list.return_value = [
+            mock.MagicMock(path="CSCI440-S26-Ada-Lovelace", id=9, created_at="2026-01-22T10:00:00Z"),
+            mock.MagicMock(path="CSCI440-F25-Ada-Lovelace", id=8, created_at="2025-08-20T10:00:00Z"),
+        ]
+        self.provider.gl.groups.get.side_effect = lambda ref: (
+            self.parent if ref == "CSUChico/CSCI440" else existing_sub
+        )
+        earlier = self.provider.gl.projects.get.return_value
+        earlier.path, earlier.archived = "CSCI440-S26-Ada-Lovelace", True
+        result = self.provider.provision(self.course, self.sub, github=self.github)
+        self.provider.gl.projects.get.assert_called_once_with(9)
+        earlier.unarchive.assert_called_once()
+        self.assertEqual(earlier.path, self.github.repo_name)
+        earlier.save.assert_called_once()
+        self.provider.gl.projects.create.assert_not_called()
+        self.assertEqual(earlier.pull_mirror.create.call_args.args[0]["url"], self.github.clone_url)
+        self.assertIn("Renamed from CSCI440-S26-Ada-Lovelace", result.message)
 
     def test_skips_membership_when_user_already_has_more_access(self):
         # e.g. an instructor testing with their own account, who owns the parent group.
