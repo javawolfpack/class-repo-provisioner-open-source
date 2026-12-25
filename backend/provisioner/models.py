@@ -7,6 +7,16 @@ from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models import F, Q
 from django.db.models.functions import Lower
+from django.utils import timezone
+
+
+def one_year_from_today():
+    """Default GitLab access expiry: the same date next year (Feb 29 -> Feb 28)."""
+    today = timezone.localdate()
+    try:
+        return today.replace(year=today.year + 1)
+    except ValueError:
+        return today.replace(year=today.year + 1, day=28)
 
 
 class Semester(models.TextChoices):
@@ -141,7 +151,9 @@ class Course(models.Model):
         "GitLab access expires",
         null=True,
         blank=True,
-        help_text="Optional date the student's GitLab membership expires.",
+        default=one_year_from_today,
+        help_text="Date the student's GitLab membership expires. Defaults to one year "
+        "from when the course is created; clear it for access that never expires.",
     )
     returning_students = models.CharField(
         max_length=10,

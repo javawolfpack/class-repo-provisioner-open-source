@@ -1,3 +1,4 @@
+import datetime
 from unittest import mock
 
 from django.core.cache import cache
@@ -6,7 +7,7 @@ from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from . import gitops
-from .models import Course, GitLabSync, Provider, Submission, name_part
+from .models import Course, GitLabSync, Provider, Submission, name_part, one_year_from_today
 from .providers import BaseProvider, ProvisionError, ProvisionResult
 
 IMMEDIATE_TASKS = {"default": {"BACKEND": "django.tasks.backends.immediate.ImmediateBackend"}}
@@ -66,6 +67,12 @@ class ModelTests(TestCase):
             course.repo_name_for("Mary Ann", "O'Neil", "x"), "CSCI440-F26-Mary-Ann-O-Neil"
         )
 
+    def test_gitlab_access_defaults_to_one_year_out(self):
+        with mock.patch("django.utils.timezone.localdate", return_value=datetime.date(2026, 8, 20)):
+            self.assertEqual(make_course().gitlab_access_expires, datetime.date(2027, 8, 20))
+        with mock.patch("django.utils.timezone.localdate", return_value=datetime.date(2028, 2, 29)):
+            self.assertEqual(one_year_from_today(), datetime.date(2029, 2, 28))
+
     def test_any_term_regex_matches_only_this_students_repo_for_this_course(self):
         regex = make_course().any_term_repo_regex("Ada", "Lovelace", "octocat")
         for name in ("CSCI440-S26-Ada-Lovelace", "CSCI440-F25-ada-lovelace", "CSCI440-W19-Ada-Lovelace"):
@@ -110,7 +117,11 @@ class ModelTests(TestCase):
         ).full_clean()
 
 
-@override_settings(TASKS=IMMEDIATE_TASKS, REST_FRAMEWORK=NO_THROTTLE)
+# Typed-username tests: turn sign-in off even if the local .env has OAuth keys.
+NO_OAUTH = {"GITHUB_OAUTH_CLIENT_ID": "", "GITLAB_OAUTH_CLIENT_ID": ""}
+
+
+@override_settings(TASKS=IMMEDIATE_TASKS, REST_FRAMEWORK=NO_THROTTLE, **NO_OAUTH)
 class ApiTests(TestCase):
     def setUp(self):
         cache.clear()  # DRF throttle counters live in the cache
@@ -432,7 +443,7 @@ class AdminTests(TestCase):
             self.assertEqual(self.client.get(url).status_code, 200, url)
 
     def test_copy_to_next_term(self):
-        course = make_course(semester="Fall", year=2026)
+        course = make_course(semester="Fall", year=2026, gitlab_access_expires=datetime.date(2020, 1, 1))
         self.client.post(
             "/admin/provisioner/course/",
             {"action": "copy_to_next_term", "_selected_action": [course.pk]},
@@ -440,6 +451,15 @@ class AdminTests(TestCase):
         new = Course.objects.exclude(pk=course.pk).get()
         self.assertEqual((new.semester, new.year, new.active), ("Spring", 2027, False))
         self.assertNotEqual(new.token, course.token)
+        self.assertEqual(new.gitlab_access_expires, one_year_from_today())
+
+    def test_copy_keeps_never_expiring_access(self):
+        course = make_course(semester="Fall", year=2026, gitlab_access_expires=None)
+        self.client.post(
+            "/admin/provisioner/course/",
+            {"action": "copy_to_next_term", "_selected_action": [course.pk]},
+        )
+        self.assertIsNone(Course.objects.exclude(pk=course.pk).get().gitlab_access_expires)
 
 
 @override_settings(GITHUB_TOKEN="test-token")
@@ -764,7 +784,7 @@ class GitOpsTests(TestCase):
         self.assertIn("***", str(ctx.exception))
 
 
-@override_settings(TASKS=IMMEDIATE_TASKS, REST_FRAMEWORK=NO_THROTTLE, GITHUB_TOKEN="")
+@override_settings(TASKS=IMMEDIATE_TASKS, REST_FRAMEWORK=NO_THROTTLE, GITHUB_TOKEN="", **NO_OAUTH)
 class NotConfiguredTests(TestCase):
     def test_missing_token_returns_503(self):
         cache.clear()
