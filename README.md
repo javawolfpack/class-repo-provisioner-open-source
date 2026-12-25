@@ -102,6 +102,33 @@ Everything is set in `.env`. See [`.env.example`](.env.example) for every option
 | `APP_TITLE` | Title of the student app (set at build time). |
 | `API_BASE_URL` | Leave empty unless the API is on a different origin than the app. |
 | `HTTP_PORT` | Host port for NGINX (default 8080). |
+| `PUBLIC_URL` | Public address, e.g. `https://repos.example.edu`. Used for sign-in callback URLs. |
+| `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`, `GITLAB_OAUTH_CLIENT_ID`, `GITLAB_OAUTH_CLIENT_SECRET` | Optional student sign-in; see below. |
+
+### Student sign-in (recommended)
+
+By default students type their GitHub/GitLab username, and nothing stops them
+typing someone else's. With sign-in turned on for a host, they click **Sign in
+with GitHub** (or GitLab) instead, and the username comes from their own account.
+The server ignores typed usernames for that host, keeps only the username and
+numeric account ID (the access token is used once to read the profile and then
+dropped), and forgets the sign-in after a successful request or after
+`OAUTH_SIGNIN_MAX_AGE` seconds, so the next student on a lab computer starts fresh.
+
+1. **GitHub:** Settings → Developer settings → OAuth Apps → New OAuth App (on
+   your account or an org). Homepage: your `PUBLIC_URL`. Callback URL:
+   `<PUBLIC_URL>/api/auth/github/callback`. No scopes are requested. Copy the
+   client ID and a new client secret into `GITHUB_OAUTH_CLIENT_ID` /
+   `GITHUB_OAUTH_CLIENT_SECRET`.
+2. **GitLab:** User (or group) Settings → Applications → Add new application.
+   Callback URL: `<PUBLIC_URL>/api/auth/gitlab/callback`, Confidential on, scope
+   `read_user` only. Copy the ID and secret into `GITLAB_OAUTH_CLIENT_ID` /
+   `GITLAB_OAUTH_CLIENT_SECRET`.
+3. Set `PUBLIC_URL` and restart: `docker compose up -d web worker`.
+
+Each host is independent: one with no keys keeps the typed username field. The
+admin's submission list shows whether each request was signed in. Sign-in needs
+the app and API on the same origin (the bundled NGINX setup).
 
 ### HTTPS
 
@@ -132,7 +159,10 @@ checks have a stricter limit.
 | POST | `/api/test/token` | `id`, `coursetoken` | 200 / 403 |
 | POST | `/api/test/github/username` | `githubusername` | 200 / 404 |
 | POST | `/api/test/gitlab/username` | `gitlabusername` | 200 / 404 |
-| POST | `/api/submissions` | `id`, `firstname`, `lastname`, `githubusername` and/or `gitlabusername` (per course), `coursetoken` | 202 queued (409 if it already exists) |
+| GET | `/api/auth/me` |  | `available` (which hosts have sign-in) and the signed-in `github` / `gitlab` account |
+| GET | `/api/auth/<host>/login?next=/` |  | Redirects to GitHub/GitLab sign-in, then back to `next` |
+| POST | `/api/auth/logout` | `provider` (optional) | Forgets one or both sign-ins |
+| POST | `/api/submissions` | `id`, `firstname`, `lastname`, `githubusername` and/or `gitlabusername` (per course, unless that host uses sign-in), `coursetoken` | 202 queued (401 if sign-in is needed, 409 if it already exists) |
 | GET | `/api/submissions/<id>` |  | `status`: `queued` / `running` / `succeeded` / `failed`, plus `message`, `github_repo_url`, `gitlab_repo_url` |
 | GET | `/api/health` |  | `{"status": "ok"}` |
 
@@ -170,6 +200,7 @@ backend/            Django project (config/) and app (provisioner/)
     models.py       Course, Submission
     admin.py        Admin screens and actions
     api.py          JSON API for the Flutter app
+    oauth.py        Student sign-in with GitHub/GitLab
     providers.py    GitHub and GitLab logic
     gitops.py       git clone/push for starter code and GitHub -> GitLab copies
     tasks.py        Background task run by the worker

@@ -94,6 +94,29 @@ class ApiClient {
     }
   }
 
+  /// Which hosts have sign-in enabled, and who is signed in to each:
+  /// {"available": {"github": bool, "gitlab": bool}, "github": {"username": ..}|null, ...}
+  /// Any failure counts as "no sign-in", and the form falls back to typed
+  /// usernames (the server still insists on sign-in where it's enabled).
+  Future<Map<String, dynamic>> getAuth() async {
+    try {
+      final data = await _send(_http.get(apiUri('auth/me'), headers: _jsonHeaders));
+      if (data is Map && data['available'] is Map) {
+        return Map<String, dynamic>.from(data);
+      }
+    } catch (_) {}
+    return const {'available': <String, dynamic>{}};
+  }
+
+  /// The address that starts signing in with [provider] and comes back to [returnPath].
+  Uri signInUri(String provider, String returnPath) =>
+      apiUri('auth/$provider/login').replace(queryParameters: {'next': returnPath});
+
+  Future<void> signOut(String provider) async {
+    await _send(_http.post(apiUri('auth/logout'),
+        headers: _jsonHeaders, body: jsonEncode({'provider': provider})));
+  }
+
   Future<Map<String, dynamic>> createSubmission(Map<String, dynamic> body) async {
     final data = await _send(_http.post(apiUri('submissions'),
         headers: _jsonHeaders, body: jsonEncode(body)));

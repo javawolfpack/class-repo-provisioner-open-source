@@ -1,6 +1,9 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 
 import 'api.dart';
+import 'browser.dart' as browser;
 import 'config.dart';
 import 'repo_form.dart';
 
@@ -46,6 +49,39 @@ class _MyHomePageState extends State<MyHomePage> {
   void initState() {
     super.initState();
     courses = widget.api.getCourses();
+    _resumeAfterSignIn();
+  }
+
+  /// Back from signing in with GitHub/GitLab: reopen the form the student was
+  /// filling in, with what they had typed.
+  void _resumeAfterSignIn() {
+    final saved = browser.takePending();
+    if (saved == null) return;
+    final authError = browser.pageQuery()['auth_error'];
+    browser.clearPageQuery();
+    Map<String, dynamic> pending;
+    try {
+      pending = Map<String, dynamic>.from(jsonDecode(saved) as Map);
+    } catch (_) {
+      return;
+    }
+    courses.then((list) {
+      final match = list
+          .map((c) => Map<String, dynamic>.from(c as Map))
+          .where((c) => c['id'] == pending['course']);
+      if (match.isEmpty || !mounted) return;
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (context) => RepoForm(
+            course: match.first,
+            api: widget.api,
+            initial: pending,
+            authError: authError,
+          ),
+        ),
+      );
+    }, onError: (_) {});
   }
 
   void _reload() {

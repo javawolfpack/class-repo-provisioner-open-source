@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import api
+from . import api, oauth
 from .models import Provider
 
 urlpatterns = [
@@ -15,6 +15,10 @@ urlpatterns = [
         "test/gitlab/username",
         api.UsernameTestView.as_view(provider=Provider.GITLAB, field="gitlabusername"),
     ),
+    path("auth/me", oauth.MeView.as_view()),
+    path("auth/logout", oauth.LogoutView.as_view()),
+    path("auth/<str:provider>/login", oauth.login),
+    path("auth/<str:provider>/callback", oauth.callback),
     path("submissions", api.SubmissionCreateView.as_view()),
     path("submissions/<uuid:pk>", api.SubmissionDetailView.as_view()),
 ]

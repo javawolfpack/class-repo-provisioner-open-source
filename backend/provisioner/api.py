@@ -5,7 +5,9 @@ POST /api/test/token                {id, coursetoken}           -> 200 / 403
 POST /api/test/github/username      {githubusername}            -> 200 / 404
 POST /api/test/gitlab/username      {gitlabusername}            -> 200 / 404
 POST /api/submissions               {id, firstname, lastname, githubusername, gitlabusername, coursetoken}
-                                    (each username required if the course uses that host)
+                                    (each username required if the course uses that host;
+                                    for a host with sign-in enabled the signed-in account
+                                    is used instead and typed usernames are ignored)
                                                                 -> 202 {id, status, ...}
 GET  /api/submissions/<uuid>        -> {id, status, message, repo_url, github_repo_url, gitlab_repo_url, ...}
 GET  /api/health                    -> {"status": "ok"}
@@ -23,7 +25,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
-from . import tasks
+from . import oauth, tasks
 from .models import Course, Provider, Submission
 from .providers import ProviderNotConfigured, ProvisionError, get_provider
 
@@ -179,12 +181,23 @@ class SubmissionCreateView(APIView):
         if not token_ok(course, d["coursetoken"]):
             return error("Invalid course token.", status.HTTP_403_FORBIDDEN)
 
-        usernames = {}
+        usernames, user_ids = {}, {}
         for provider in course.providers:
+            label = Provider(provider).label
+            if oauth.is_enabled(provider):
+                signed_in = oauth.identity(request, provider)
+                if signed_in is None:
+                    return error(
+                        f"Please sign in with {label} first.",
+                        status.HTTP_401_UNAUTHORIZED,
+                    )
+                usernames[provider] = signed_in["username"]
+                user_ids[provider] = signed_in["id"]
+                continue
             name = d.get(f"{provider}username", "").strip()
             if not name:
                 return error(
-                    f"Your {Provider(provider).label} username is required.",
+                    f"Your {label} username is required.",
                     status.HTTP_400_BAD_REQUEST,
                 )
             usernames[provider] = name
@@ -197,6 +210,11 @@ class SubmissionCreateView(APIView):
             match |= Q(github_username__iexact=usernames[Provider.GITHUB])
         if Provider.GITLAB in usernames:
             match |= Q(gitlab_username__iexact=usernames[Provider.GITLAB])
+        # Catches a student who renamed their account since an earlier request.
+        if Provider.GITHUB in user_ids:
+            match |= Q(github_user_id=user_ids[Provider.GITHUB])
+        if Provider.GITLAB in user_ids:
+            match |= Q(gitlab_user_id=user_ids[Provider.GITLAB])
         existing = live.filter(match).first()
         if existing:
             return Response(
@@ -214,6 +232,8 @@ class SubmissionCreateView(APIView):
             last_name=d["lastname"],
             github_username=usernames.get(Provider.GITHUB, ""),
             gitlab_username=usernames.get(Provider.GITLAB, ""),
+            github_user_id=user_ids.get(Provider.GITHUB),
+            gitlab_user_id=user_ids.get(Provider.GITLAB),
         )
 
         # Fast feedback for the common failure cases before queueing.
@@ -221,7 +241,8 @@ class SubmissionCreateView(APIView):
             label = Provider(provider_name).label
             try:
                 provider = get_provider(provider_name)
-                if not provider.user_exists(username):
+                # A signed-in account is known to exist.
+                if provider_name not in user_ids and not provider.user_exists(username):
                     return error(
                         f"{label} user '{username}' was not found.",
                         status.HTTP_404_NOT_FOUND,
@@ -248,6 +269,8 @@ class SubmissionCreateView(APIView):
                 status.HTTP_409_CONFLICT,
             )
 
+        # Done with the sign-in: the next student on this computer starts fresh.
+        oauth.clear(request)
         submission.refresh_from_db()
         return Response(
             SubmissionStatusSerializer(submission).data,

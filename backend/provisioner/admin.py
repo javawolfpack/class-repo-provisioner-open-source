@@ -142,10 +142,12 @@ class SubmissionAdmin(admin.ModelAdmin):
         "last_name",
         "github_username",
         "gitlab_username",
+        "signed_in",
         "status",
         "repo_links",
     )
     list_filter = ("status", "course")
+    list_select_related = ("course",)
     search_fields = ("first_name", "last_name", "github_username", "gitlab_username", "repo_name")
     date_hierarchy = "created"
     readonly_fields = (
@@ -155,6 +157,8 @@ class SubmissionAdmin(admin.ModelAdmin):
         "last_name",
         "github_username",
         "gitlab_username",
+        "github_user_id",
+        "gitlab_user_id",
         "status",
         "message",
         "repo_name",
@@ -168,6 +172,13 @@ class SubmissionAdmin(admin.ModelAdmin):
 
     def has_add_permission(self, request):
         return False
+
+    @admin.display(description="Signed in", boolean=True)
+    def signed_in(self, obj):
+        """Whether every username came from the student signing in (not typed)."""
+        hosts = obj.course.providers
+        ids = {"github": obj.github_user_id, "gitlab": obj.gitlab_user_id}
+        return all(ids[h] for h in hosts)
 
     @admin.display(description="Repos")
     def repo_links(self, obj):

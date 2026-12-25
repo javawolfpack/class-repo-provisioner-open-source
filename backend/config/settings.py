@@ -158,6 +158,22 @@ GITHUB_MIRROR_TOKEN = env("GITHUB_MIRROR_TOKEN", default="")
 GITLAB_TOKEN = env("GITLAB_TOKEN", default="")
 GITLAB_URL = env("GITLAB_URL", default="https://gitlab.com")
 
+# Student sign-in (OAuth). When a host's client ID and secret are set, students
+# sign in with that host instead of typing their username, so they can't enter
+# someone else's. Leave empty to keep typed usernames for that host.
+# Callback URLs to register: <PUBLIC_URL>/api/auth/github/callback and
+# <PUBLIC_URL>/api/auth/gitlab/callback.
+GITHUB_OAUTH_CLIENT_ID = env("GITHUB_OAUTH_CLIENT_ID", default="")
+GITHUB_OAUTH_CLIENT_SECRET = env("GITHUB_OAUTH_CLIENT_SECRET", default="")
+GITLAB_OAUTH_CLIENT_ID = env("GITLAB_OAUTH_CLIENT_ID", default="")
+GITLAB_OAUTH_CLIENT_SECRET = env("GITLAB_OAUTH_CLIENT_SECRET", default="")
+# Public address of the site, e.g. https://repo.example.edu. Used to build the
+# OAuth callback URLs; if empty they're built from the incoming request.
+PUBLIC_URL = env("PUBLIC_URL", default="").rstrip("/")
+# How long a sign-in counts for a repo request (it's also cleared after a
+# successful request), so the next student on a shared lab computer can't reuse it.
+OAUTH_SIGNIN_MAX_AGE = env.int("OAUTH_SIGNIN_MAX_AGE", default=30 * 60)
+
 # Default repo name pattern. Placeholders: {program} {number} {semester}
 # {semester_code} {year} {yy} {first} {last} {username}
 REPO_NAME_PATTERN = env(
