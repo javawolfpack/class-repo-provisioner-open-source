@@ -6,7 +6,7 @@ from django.db import IntegrityError, transaction
 from django.utils.html import format_html, format_html_join
 
 from . import tasks
-from .models import Course, Semester, Submission
+from .models import Course, Semester, Submission, one_year_from_today
 
 admin.site.site_header = f"{settings.SITE_NAME} admin"
 admin.site.site_title = settings.SITE_NAME
@@ -102,6 +102,8 @@ class CourseAdmin(admin.ModelAdmin):
     def regenerate_tokens(self, request, queryset):
         for course in queryset:
             course.token = secrets.token_urlsafe(9)
+            if course.gitlab_access_expires:
+                course.gitlab_access_expires = one_year_from_today()
             course.save(update_fields=["token", "updated"])
         self.message_user(request, f"New tokens set for {queryset.count()} course(s).")
 
@@ -121,6 +123,8 @@ class CourseAdmin(admin.ModelAdmin):
             course.semester, course.year = nxt, year
             course.active = False
             course.token = secrets.token_urlsafe(9)
+            if course.gitlab_access_expires:
+                course.gitlab_access_expires = one_year_from_today()
             try:
                 with transaction.atomic():
                     course.save()
