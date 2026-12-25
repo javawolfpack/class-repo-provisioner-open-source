@@ -306,6 +306,109 @@ class ApiTests(TestCase):
         self.assertEqual(self.gh.calls, [])
 
 
+OAUTH = dict(
+    GITHUB_OAUTH_CLIENT_ID="gh-client", GITHUB_OAUTH_CLIENT_SECRET="gh-secret",
+    GITLAB_OAUTH_CLIENT_ID="", GITLAB_OAUTH_CLIENT_SECRET="",
+    PUBLIC_URL="https://repo.example.edu",
+)
+
+
+def fake_http(username="octocat", user_id=583231, token="tok"):
+    """Patch requests in oauth.py: token exchange, then the profile read."""
+    post = mock.Mock(ok=True, status_code=200, text="")
+    post.json.return_value = {"access_token": token} if token else {"error": "bad_verification_code"}
+    get = mock.Mock()
+    get.json.return_value = {"login": username, "id": user_id, "name": "Ada L"}
+    return (
+        mock.patch("provisioner.oauth.requests.post", return_value=post),
+        mock.patch("provisioner.oauth.requests.get", return_value=get),
+    )
+
+
+@override_settings(TASKS=IMMEDIATE_TASKS, REST_FRAMEWORK=NO_THROTTLE, **OAUTH)
+class SignInTests(TestCase):
+    setUp = ApiTests.setUp
+    body = ApiTests.body
+    submit = ApiTests.submit
+
+    def sign_in(self, **kw):
+        resp = self.client.get("/api/auth/github/login", {"next": "/#/course/1"})
+        self.assertEqual(resp.status_code, 302)
+        self.assertIn("https://github.com/login/oauth/authorize?", resp["Location"])
+        self.assertIn("redirect_uri=https%3A%2F%2Frepo.example.edu%2Fapi%2Fauth%2Fgithub%2Fcallback", resp["Location"])
+        state = self.client.session["oauth_state_github"]
+        post, get = fake_http(**kw)
+        with post as p, get:
+            resp = self.client.get("/api/auth/github/callback", {"code": "abc", "state": state})
+        return resp, p
+
+    def test_me_reports_which_hosts_have_sign_in(self):
+        me = self.client.get("/api/auth/me").json()
+        self.assertEqual(me["available"], {"github": True, "gitlab": False})
+        self.assertIsNone(me["github"])
+
+    def test_sign_in_flow_stores_identity_and_returns_to_app(self):
+        resp, post = self.sign_in()
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(resp["Location"], "/#/course/1")
+        self.assertEqual(post.call_args.kwargs["data"]["client_secret"], "gh-secret")
+        me = self.client.get("/api/auth/me").json()
+        self.assertEqual(me["github"], {"username": "octocat", "name": "Ada L"})
+
+    def test_submission_uses_signed_in_account_not_typed_one(self):
+        self.sign_in()
+        resp = self.submit(githubusername="someone-else")
+        self.assertEqual(resp.status_code, 202, resp.content)
+        sub = Submission.objects.get()
+        self.assertEqual((sub.github_username, sub.github_user_id), ("octocat", 583231))
+        # Cleared afterwards so the next student on this computer starts fresh.
+        self.assertIsNone(self.client.get("/api/auth/me").json()["github"])
+
+    def test_submission_requires_sign_in(self):
+        resp = self.submit()
+        self.assertEqual(resp.status_code, 401)
+        self.assertIn("sign in with GitHub", resp.json()["detail"])
+
+    def test_old_sign_in_no_longer_counts(self):
+        self.sign_in()
+        with override_settings(OAUTH_SIGNIN_MAX_AGE=-1):
+            self.assertEqual(self.submit().status_code, 401)
+
+    def test_duplicate_caught_by_account_id_after_rename(self):
+        self.sign_in()
+        self.assertEqual(self.submit().status_code, 202)
+        self.gh.users.add("octocat-renamed")
+        self.sign_in(username="octocat-renamed")
+        self.assertEqual(self.submit().status_code, 409)
+
+    def test_bad_state_is_rejected(self):
+        self.client.get("/api/auth/github/login")
+        resp = self.client.get("/api/auth/github/callback", {"code": "abc", "state": "forged"})
+        self.assertIn("auth_error=", resp["Location"])
+        self.assertIsNone(self.client.get("/api/auth/me").json()["github"])
+
+    def test_failed_token_exchange_reports_error(self):
+        resp, _ = self.sign_in(token=None)
+        self.assertTrue(resp["Location"].startswith("/#/course/1?auth_error="))
+
+    def test_next_must_stay_on_this_site(self):
+        self.client.get("/api/auth/github/login", {"next": "//evil.example.com/"})
+        self.assertEqual(self.client.session["oauth_next"], "/")
+
+    def test_gitlab_without_keys_keeps_typed_username(self):
+        self.course.use_github, self.course.use_gitlab = False, True
+        self.course.gitlab_parent_group = "g"
+        self.course.save()
+        self.assertEqual(self.client.get("/api/auth/gitlab/login").status_code, 404)
+        resp = self.submit(gitlabusername="tanuki")
+        self.assertEqual(resp.status_code, 202, resp.content)
+
+    def test_logout_clears_one_host(self):
+        self.sign_in()
+        self.client.post("/api/auth/logout", {"provider": "github"}, format="json")
+        self.assertIsNone(self.client.get("/api/auth/me").json()["github"])
+
+
 class AdminTests(TestCase):
     def setUp(self):
         from django.contrib.auth.models import User

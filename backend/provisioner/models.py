@@ -284,6 +284,10 @@ class Submission(models.Model):
     last_name = models.CharField(max_length=100)
     github_username = models.CharField(max_length=100, blank=True)
     gitlab_username = models.CharField(max_length=100, blank=True)
+    # Numeric account IDs, set when the student signed in with that host. Unlike
+    # usernames they never change, and they prove the account is the student's.
+    github_user_id = models.BigIntegerField("GitHub user ID", null=True, blank=True)
+    gitlab_user_id = models.BigIntegerField("GitLab user ID", null=True, blank=True)
     status = models.CharField(
         max_length=10, choices=Status.choices, default=Status.QUEUED, db_index=True
     )
